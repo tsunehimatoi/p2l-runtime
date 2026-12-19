@@ -1,0 +1,23 @@
+{
+  "name": "com.psd2live.runtime",
+  "version": "1.7.0",
+  "displayName": "PSD2Live Runtime (p2lrt)",
+  "description": "MIT-licensed runtime for playing .p2lrt rigs compiled by PSD2Live in Unity.",
+  "unity": "2021.3",
+  "license": "MIT",
+  "licensesUrl": "https://github.com/tsunehimatoi/p2l-runtime/blob/main/LICENSE",
+  "documentationUrl": "https://github.com/tsunehimatoi/p2l-runtime#unity-upm",
+  "changelogUrl": "https://github.com/tsunehimatoi/p2l-runtime/releases",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/tsunehimatoi/p2l-runtime.git"
+  },
+  "keywords": [
+    "psd2live",
+    "p2lrt",
+    "2d",
+    "rig",
+    "animation",
+    "live2d"
+  ]
+}
