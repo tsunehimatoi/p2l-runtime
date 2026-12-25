@@ -850,3 +850,357 @@ fn cjk_utf8_expression_and_motion_names_never_panic_on_char_boundaries() {
     assert_eq!(clean_expression_id("", "expressions/角色.微笑.exp3.json", "角色", 2), "微笑");
     assert_eq!(clean_expression_id("微", "", "ab", 3), "微");
 }
+
+#[test]
+fn prepare_inputs_passes_finite_repeating_parameters_directly_and_defaults_non_finite() {
+    use crate::cubism::wasm_core::*;
+    let _guard = core_test_lock();
+
+    // Build a minimal WASM descriptor with 2 parameters:
+    //   0: ParamRepeat [-30, 30], default 5, repeat = 1
+    //   1: ParamPlain  [0, 1],    default 0.5, repeat = 0
+    let mut desc = Vec::new();
+    let push_u8 = |out: &mut Vec<u8>, v: u8| out.push(v);
+    let push_u16 = |out: &mut Vec<u8>, v: u16| out.extend_from_slice(&v.to_le_bytes());
+    let push_i32 = |out: &mut Vec<u8>, v: i32| out.extend_from_slice(&v.to_le_bytes());
+    let push_u32 = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
+    let push_f32 = |out: &mut Vec<u8>, v: f32| out.extend_from_slice(&v.to_le_bytes());
+    let push_str = |out: &mut Vec<u8>, s: &str| {
+        push_u32(out, s.len() as u32);
+        out.extend_from_slice(s.as_bytes());
+    };
+
+    for v in [200.0f32, 200.0, 100.0, 100.0, 100.0] {
+        push_f32(&mut desc, v);
+    }
+    push_u32(&mut desc, 2);
+    push_str(&mut desc, "ParamRepeat");
+    push_i32(&mut desc, 0);
+    push_f32(&mut desc, -30.0);
+    push_f32(&mut desc, 30.0);
+    push_f32(&mut desc, 5.0);
+    push_i32(&mut desc, 1); // repeat = true
+
+    push_str(&mut desc, "ParamPlain");
+    push_i32(&mut desc, 0);
+    push_f32(&mut desc, 0.0);
+    push_f32(&mut desc, 1.0);
+    push_f32(&mut desc, 0.5);
+    push_i32(&mut desc, 0); // repeat = false
+
+    push_u32(&mut desc, 1);
+    push_str(&mut desc, "PartRoot");
+    push_f32(&mut desc, 1.0);
+    push_i32(&mut desc, -1);
+    push_i32(&mut desc, -1);
+
+    push_u32(&mut desc, 1);
+    push_str(&mut desc, "Mesh0");
+    push_u8(&mut desc, 4);
+    push_u8(&mut desc, 1);
+    push_i32(&mut desc, 0);
+    push_i32(&mut desc, 500);
+    push_f32(&mut desc, 1.0);
+    push_i32(&mut desc, 0);
+    push_i32(&mut desc, 0);
+    for c in [1.0f32, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0] {
+        push_f32(&mut desc, c);
+    }
+    push_u32(&mut desc, 0);
+    push_u32(&mut desc, 3);
+    for uv in [0.0f32, 0.0, 1.0, 0.0, 0.0, 1.0] {
+        push_f32(&mut desc, uv);
+    }
+    push_u32(&mut desc, 3);
+    for idx in [0u16, 1, 2] {
+        push_u16(&mut desc, idx);
+    }
+    for pos in [0.0f32, 0.0, 0.5, 0.0, 0.0, 0.5] {
+        push_f32(&mut desc, pos);
+    }
+    push_u32(&mut desc, 0);
+    push_i32(&mut desc, 0);
+
+    let moc = synthetic_moc3();
+    unsafe {
+        let tid = p2l_wasm_register_moc3(desc.as_ptr(), desc.len(), 0x0503_0000);
+        assert_ne!(tid, 0);
+        let mut err = [0i8; 256];
+        let rig = p2l_rig_load(moc.as_ptr(), moc.len(), err.as_mut_ptr() as *mut _, err.len());
+        assert!(!rig.is_null());
+        let iid = p2l_wasm_last_instance();
+        let mut ptrs = [0usize; 12];
+        assert_eq!(p2l_wasm_instance_buffers(iid, ptrs.as_mut_ptr()), 3);
+
+        p2l_behaviors(rig, 0);
+
+        // Finite values on repeating (including upper boundary 30.0 and out-of-range 45.0 / -45.0)
+        // and non-repeating parameters must pass straight through without host pre-wrapping/clamping.
+        for (p0, p1) in [(30.0f32, 0.25f32), (45.0, 1.5), (-45.0, -0.5)] {
+            p2l_set_parameter(rig, 0, p0);
+            p2l_set_parameter(rig, 1, p1);
+            p2l_wasm_prepare_update(rig, 0.0, STAGE_ALL);
+            let param_buf = std::slice::from_raw_parts(ptrs[0] as *const f32, 2);
+            assert_eq!(param_buf[0], p0, "repeating param must pass through unmodified");
+            assert_eq!(param_buf[1], p1, "finite param must pass through unmodified");
+        }
+
+        // Non-finite values must fall back to the parameter's default.
+        for (p0, p1) in [(f32::NAN, f32::INFINITY), (f32::NEG_INFINITY, f32::NAN)] {
+            p2l_set_parameter(rig, 0, p0);
+            p2l_set_parameter(rig, 1, p1);
+            p2l_wasm_prepare_update(rig, 0.0, STAGE_ALL);
+            let param_buf = std::slice::from_raw_parts(ptrs[0] as *const f32, 2);
+            assert_eq!(param_buf[0], 5.0, "non-finite repeating param must fall back to default");
+            assert_eq!(param_buf[1], 0.5, "non-finite plain param must fall back to default");
+        }
+
+        p2l_rig_free(rig);
+        p2l_wasm_free_instance(iid);
+        p2l_wasm_free_template(tid);
+        assert_eq!(registry_counts(), (0, 0, None));
+    }
+}
+
+#[test]
+fn load_moc3_file_discovers_sibling_manifest_and_bare_companions() {
+    let _guard = core_test_lock();
+    let core_lib = mock_core_library();
+    let lib_c = CString::new(core_lib.to_string_lossy().as_ref()).unwrap();
+    let mut err = [0i8; 256];
+    assert!(unsafe { p2l_set_cubism_core(lib_c.as_ptr(), err.as_mut_ptr() as *mut _, err.len()) });
+
+    let base = std::env::temp_dir().join(format!("p2l_moc3_companion_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+
+    // Case 1: Opening `hero.moc3` directly when sibling `hero.model3.json` exists must load its manifest & textures.
+    let dir1 = base.join("with_manifest");
+    fs::create_dir_all(dir1.join("hero.2048")).unwrap();
+    fs::write(dir1.join("hero.moc3"), synthetic_moc3()).unwrap();
+    fs::write(dir1.join("hero.2048/texture_00.png"), tiny_png_2x2()).unwrap();
+    fs::write(
+        dir1.join("hero.cdi3.json"),
+        r#"{"Version":3,"Parameters":[{"Id":"ParamAngleX","GroupId":"","Name":"Head Turn"}],"ParameterGroups":[],"Parts":[]}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir1.join("hero.model3.json"),
+        r#"{"Version":3,"FileReferences":{"Moc":"hero.moc3","Textures":["hero.2048/texture_00.png"],"DisplayInfo":"hero.cdi3.json"}}"#,
+    )
+    .unwrap();
+
+    let moc1 = CString::new(dir1.join("hero.moc3").to_string_lossy().as_ref()).unwrap();
+    let rig1 = unsafe { p2l_rig_load_file(moc1.as_ptr(), 0, err.as_mut_ptr() as *mut _, err.len()) };
+    assert!(!rig1.is_null(), "opening hero.moc3 with sibling manifest failed");
+    unsafe {
+        assert_eq!(p2l_texture_count(rig1), 1);
+        let mut len = 0usize;
+        let mut w = 0u32;
+        let mut h = 0u32;
+        let png_ptr = p2l_texture_png(rig1, 0, &mut len, &mut w, &mut h);
+        assert!(!png_ptr.is_null() && len > 0 && w == 1 && h == 1);
+        let pname = CStr::from_ptr(p2l_parameter_name(rig1, 0)).to_str().unwrap();
+        assert_eq!(pname, "Head Turn");
+        p2l_rig_free(rig1);
+    }
+
+    // Case 2: Opening bare `solo.moc3` with NO `.model3.json` must auto-discover `solo.2048/texture_00.png` + `.cdi3.json`.
+    let dir2 = base.join("bare_moc3");
+    fs::create_dir_all(dir2.join("solo.2048")).unwrap();
+    fs::write(dir2.join("solo.moc3"), synthetic_moc3()).unwrap();
+    fs::write(dir2.join("solo.2048/texture_00.png"), tiny_png_2x2()).unwrap();
+    fs::write(
+        dir2.join("solo.cdi3.json"),
+        r#"{"Version":3,"Parameters":[{"Id":"ParamAngleX","GroupId":"","Name":"Bare Turn"}],"ParameterGroups":[],"Parts":[]}"#,
+    )
+    .unwrap();
+
+    let moc2 = CString::new(dir2.join("solo.moc3").to_string_lossy().as_ref()).unwrap();
+    let rig2 = unsafe { p2l_rig_load_file(moc2.as_ptr(), 0, err.as_mut_ptr() as *mut _, err.len()) };
+    assert!(!rig2.is_null(), "opening bare solo.moc3 failed");
+    unsafe {
+        assert_eq!(p2l_texture_count(rig2), 1);
+        let mut len = 0usize;
+        let mut w = 0u32;
+        let mut h = 0u32;
+        let png_ptr = p2l_texture_png(rig2, 0, &mut len, &mut w, &mut h);
+        assert!(!png_ptr.is_null() && len > 0 && w == 1 && h == 1);
+        let pname = CStr::from_ptr(p2l_parameter_name(rig2, 0)).to_str().unwrap();
+        assert_eq!(pname, "Bare Turn");
+        p2l_rig_free(rig2);
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn utf8_texture_sort_key_and_multi_res_dir_selection() {
+    use super::loader::{discover_moc_textures, texture_sort_key};
+
+    // 1. Multibyte UTF-8 filenames with trailing digits must extract numeric suffixes cleanly without slicing inside a char.
+    assert_eq!(texture_sort_key("hero.2048/贴图01.png").0, 1);
+    assert_eq!(texture_sort_key("hero.2048/贴图02.png").0, 2);
+    assert_eq!(texture_sort_key("hero.2048/贴图10.png").0, 10);
+    assert_eq!(texture_sort_key("hero.2048/贴图.png").0, u32::MAX);
+    assert_eq!(texture_sort_key("02.png").0, 2);
+
+    let utf8_files = vec![
+        "hero.2048/贴图10.png".to_string(),
+        "hero.2048/贴图02.png".to_string(),
+        "hero.2048/贴图01.png".to_string(),
+    ];
+    assert_eq!(
+        discover_moc_textures(&utf8_files, "", "hero", false),
+        vec![
+            "hero.2048/贴图01.png".to_string(),
+            "hero.2048/贴图02.png".to_string(),
+            "hero.2048/贴图10.png".to_string(),
+        ]
+    );
+
+    // 2. Multi-resolution tier0 directories (`hero.1024` + `hero.2048`) must choose only the single highest-resolution dir.
+    let multi_res = vec![
+        "hero.1024/texture_00.png".to_string(),
+        "hero.1024/texture_01.png".to_string(),
+        "hero.2048/texture_00.png".to_string(),
+        "hero.2048/texture_01.png".to_string(),
+    ];
+    assert_eq!(
+        discover_moc_textures(&multi_res, "", "hero", false),
+        vec![
+            "hero.2048/texture_00.png".to_string(),
+            "hero.2048/texture_01.png".to_string(),
+        ]
+    );
+
+    // 3. Tier1 directories must also avoid interleaving across directories and prefer `textures/` over arbitrary dirs.
+    let multi_tier1 = vec![
+        "alt/texture_00.png".to_string(),
+        "alt/texture_01.png".to_string(),
+        "textures/texture_01.png".to_string(),
+        "textures/texture_00.png".to_string(),
+    ];
+    assert_eq!(
+        discover_moc_textures(&multi_tier1, "", "hero", false),
+        vec![
+            "textures/texture_00.png".to_string(),
+            "textures/texture_01.png".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn bare_moc3_in_multi_model_folder_isolates_companion_assets() {
+    let _guard = core_test_lock();
+    let core_lib = mock_core_library();
+    let lib_c = CString::new(core_lib.to_string_lossy().as_ref()).unwrap();
+    let mut err = [0i8; 256];
+    assert!(unsafe { p2l_set_cubism_core(lib_c.as_ptr(), err.as_mut_ptr() as *mut _, err.len()) });
+
+    let dir = std::env::temp_dir().join(format!("p2l_multi_model_isolation_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("hero.1024")).unwrap();
+    fs::create_dir_all(dir.join("hero.2048")).unwrap();
+    fs::create_dir_all(dir.join("villain.2048")).unwrap();
+    fs::create_dir_all(dir.join("textures")).unwrap();
+    fs::create_dir_all(dir.join("expressions")).unwrap();
+    fs::create_dir_all(dir.join("motions")).unwrap();
+
+    let png_small = tiny_png_2x2();
+    // Give hero.2048 two pages (texture_00 + texture_01) and hero.1024 only one page so selection is observable.
+    fs::write(dir.join("hero.moc3"), synthetic_moc3()).unwrap();
+    fs::write(dir.join("hero.1024/texture_00.png"), &png_small).unwrap();
+    fs::write(dir.join("hero.2048/texture_00.png"), &png_small).unwrap();
+    fs::write(dir.join("hero.2048/texture_01.png"), &png_small).unwrap();
+    fs::write(
+        dir.join("hero.cdi3.json"),
+        r#"{"Version":3,"Parameters":[{"Id":"ParamAngleX","GroupId":"","Name":"Hero Turn"}],"ParameterGroups":[],"Parts":[]}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("expressions/hero.smile.exp3.json"),
+        r#"{"Type":"Live2D Expression","FadeInTime":0.0,"FadeOutTime":0.0,"Parameters":[{"Id":"ParamAngleX","Value":5.0,"Blend":"Add"}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("motions/hero_idle.motion3.json"),
+        r#"{"Version":3,"Meta":{"Duration":1.0,"Fps":30.0,"Loop":true},"Curves":[]}"#,
+    )
+    .unwrap();
+
+    // Unrelated second model in the same folder
+    fs::write(dir.join("villain.moc3"), synthetic_moc3()).unwrap();
+    fs::write(
+        dir.join("villain.model3.json"),
+        r#"{"Version":3,"FileReferences":{"Moc":"villain.moc3","Textures":["villain.2048/texture_00.png"]}}"#,
+    )
+    .unwrap();
+    fs::write(dir.join("villain.2048/texture_00.png"), &png_small).unwrap();
+    fs::write(
+        dir.join("villain.cdi3.json"),
+        r#"{"Version":3,"Parameters":[{"Id":"ParamAngleX","GroupId":"","Name":"Villain Turn"}],"ParameterGroups":[],"Parts":[]}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("expressions/villain.angry.exp3.json"),
+        r#"{"Type":"Live2D Expression","FadeInTime":0.0,"FadeOutTime":0.0,"Parameters":[{"Id":"ParamAngleX","Value":-5.0,"Blend":"Add"}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("expressions/shared.exp3.json"),
+        r#"{"Type":"Live2D Expression","FadeInTime":0.0,"FadeOutTime":0.0,"Parameters":[{"Id":"ParamAngleX","Value":1.0,"Blend":"Add"}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("motions/villain_wave.motion3.json"),
+        r#"{"Version":3,"Meta":{"Duration":1.0,"Fps":30.0,"Loop":false},"Curves":[]}"#,
+    )
+    .unwrap();
+    fs::write(dir.join("textures/texture_00.png"), &png_small).unwrap();
+
+    // Third bare model with no matching companion assets at all
+    fs::write(dir.join("lone.moc3"), synthetic_moc3()).unwrap();
+
+    unsafe {
+        // 1. Opening `hero.moc3` gets only `hero.2048` (2 pages, not interleaved with `hero.1024` or `villain.2048`),
+        //    `hero.cdi3.json`, `hero.smile.exp3.json`, and `hero_idle.motion3.json`.
+        let hero_c = CString::new(dir.join("hero.moc3").to_string_lossy().as_ref()).unwrap();
+        let hero_rig = p2l_rig_load_file(hero_c.as_ptr(), 0, err.as_mut_ptr() as *mut _, err.len());
+        assert!(!hero_rig.is_null(), "opening hero.moc3 failed");
+        assert_eq!(p2l_texture_count(hero_rig), 2, "expected only hero.2048's 2 textures");
+        assert_eq!(
+            CStr::from_ptr(p2l_parameter_name(hero_rig, 0)).to_str().unwrap(),
+            "Hero Turn"
+        );
+        assert_eq!(p2l_expression_count(hero_rig), 1);
+        assert_eq!(
+            CStr::from_ptr(p2l_expression_id(hero_rig, 0)).to_str().unwrap(),
+            "smile"
+        );
+        assert_eq!(p2l_clip_count(hero_rig), 1);
+        assert_eq!(
+            CStr::from_ptr(p2l_clip_id(hero_rig, 0)).to_str().unwrap(),
+            "hero_idle"
+        );
+        p2l_rig_free(hero_rig);
+
+        // 2. Opening `lone.moc3` must NOT attach unrelated textures, cdi3, expressions, or motions.
+        let lone_c = CString::new(dir.join("lone.moc3").to_string_lossy().as_ref()).unwrap();
+        let lone_rig = p2l_rig_load_file(lone_c.as_ptr(), 0, err.as_mut_ptr() as *mut _, err.len());
+        assert!(!lone_rig.is_null(), "opening lone.moc3 failed");
+        let mut png_len = 0usize;
+        assert!(
+            p2l_texture_png(lone_rig, 0, &mut png_len, ptr::null_mut(), ptr::null_mut()).is_null(),
+            "lone.moc3 must not inherit unrelated model textures"
+        );
+        assert_eq!(
+            CStr::from_ptr(p2l_parameter_name(lone_rig, 0)).to_str().unwrap(),
+            "ParamAngleX"
+        );
+        assert_eq!(p2l_expression_count(lone_rig), 0);
+        assert_eq!(p2l_clip_count(lone_rig), 0);
+        p2l_rig_free(lone_rig);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

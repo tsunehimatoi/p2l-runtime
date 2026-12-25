@@ -1,29 +1,67 @@
-//! Unified multi-platform 2D GPU rendering subsystem (`p2l_gpu_*`, ABI 1.7).
+//! Unified multi-platform 2D GPU rendering subsystem (`p2l_gpu_*`, ABI 1.8).
 //!
-//! Shares Skia/Skiko's native device and command queue (`id<MTLDevice>` + `id<MTLCommandQueue>` on
-//! macOS Metal; `ID3D12Device*` + `ID3D12CommandQueue*` on Windows x64/ARM64 Direct3D 12), alongside
-//! a bit-accurate cross-platform reference `SoftwareBackend` (`P2L_GPU_BACKEND_SOFTWARE`) for
-//! headless conformance testing and driverless fallback.
+//! Shares the host's native device/context (`id<MTLDevice>` + `id<MTLCommandQueue>` on macOS/iOS
+//! Metal; `ID3D12Device*` + `ID3D12CommandQueue*` on Windows Direct3D 12; `ID3D11Device*` +
+//! `ID3D11DeviceContext*` on Windows Direct3D 11; OpenGL 3.3 Core / OpenGL ES 3.0; Vulkan 1.1+),
+//! alongside a bit-accurate cross-platform reference `SoftwareBackend` (`P2L_GPU_BACKEND_SOFTWARE`)
+//! for headless conformance testing and driverless fallback.
 
 pub mod software;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod metal;
 
 #[cfg(target_os = "windows")]
 pub mod d3d12;
 
+#[cfg(target_os = "windows")]
+pub mod d3d11;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub mod opengl;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub mod vulkan;
+
 use crate::eval::{render_group_part, RENDER_END_GROUP};
 use crate::ffi::Handle;
 use crate::rig::TextureKind;
 use std::collections::HashMap;
-use std::ffi::CStr;
+#[cfg(target_arch = "wasm32")]
+use std::ffi::c_char;
+use std::ffi::{c_void, CStr};
 
 // Public C ABI constants (`include/p2l_runtime.h`).
 pub const BACKEND_NONE: i32 = 0;
 pub const BACKEND_SOFTWARE: i32 = 1;
 pub const BACKEND_METAL: i32 = 2;
 pub const BACKEND_D3D12: i32 = 3;
+pub const BACKEND_OPENGL: i32 = 4;
+pub const BACKEND_D3D11: i32 = 5;
+pub const BACKEND_VULKAN: i32 = 6;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use opengl::GlGetProcAddress;
+
+#[cfg(target_arch = "wasm32")]
+pub type GlGetProcAddress =
+    unsafe extern "C" fn(symbol: *const c_char, user: *mut c_void) -> *const c_void;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use vulkan::VulkanInit;
+
+#[cfg(target_arch = "wasm32")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct VulkanInit {
+    pub struct_size: u32,
+    pub graphics_queue_family: u32,
+    pub instance: u64,
+    pub physical_device: u64,
+    pub device: u64,
+    pub graphics_queue: u64,
+    pub get_instance_proc_addr: *const c_void,
+}
 
 pub const PIXEL_BGRA8_PREMUL: i32 = 0;
 pub const PIXEL_RGBA8_PREMUL: i32 = 1;
@@ -472,39 +510,100 @@ fn build_mip_pyramid_into(
         let dst_len = nw * nh * 4;
         mip_arena.resize(dst_start + dst_len, 0);
 
-        for y in 0..nh {
-            let sy0 = (y * 2).min(prev_h - 1);
-            let sy1 = (y * 2 + 1).min(prev_h - 1);
-            for x in 0..nw {
-                let sx0 = (x * 2).min(prev_w - 1);
-                let sx1 = (x * 2 + 1).min(prev_w - 1);
-                let mut sum = [0u32; 4];
-                if let Some((p_start, _)) = prev_in_arena {
-                    let o00 = p_start + (sy0 * prev_w + sx0) * 4;
-                    let o10 = p_start + (sy0 * prev_w + sx1) * 4;
-                    let o01 = p_start + (sy1 * prev_w + sx0) * 4;
-                    let o11 = p_start + (sy1 * prev_w + sx1) * 4;
-                    for c in 0..4 {
-                        sum[c] = mip_arena[o00 + c] as u32
-                            + mip_arena[o10 + c] as u32
-                            + mip_arena[o01 + c] as u32
-                            + mip_arena[o11 + c] as u32;
-                    }
-                } else {
-                    let o00 = (sy0 * prev_w + sx0) * 4;
-                    let o10 = (sy0 * prev_w + sx1) * 4;
-                    let o01 = (sy1 * prev_w + sx0) * 4;
-                    let o11 = (sy1 * prev_w + sx1) * 4;
-                    for c in 0..4 {
-                        sum[c] = level0_bgra[o00 + c] as u32
-                            + level0_bgra[o10 + c] as u32
-                            + level0_bgra[o01 + c] as u32
-                            + level0_bgra[o11 + c] as u32;
+        let (prev_slice_storage, dst_slice) = mip_arena.split_at_mut(dst_start);
+        let src_buf: &[u8] = match prev_in_arena {
+            Some((p_start, p_len)) => &prev_slice_storage[p_start..p_start + p_len],
+            None => level0_bgra,
+        };
+        let dst_buf = &mut dst_slice[..dst_len];
+
+        if prev_w == nw * 2 && prev_h == nh * 2 {
+            // Fast auto-vectorized 2x2 box-filter path for even/power-of-two dimensions (zero bounds checks).
+            let src_stride = prev_w * 4;
+            let dst_stride = nw * 4;
+            let downsample_band = |dst_band: &mut [u8], y_start: usize| {
+                for (dy, dst_row) in dst_band.chunks_exact_mut(dst_stride).enumerate() {
+                    let y = y_start + dy;
+                    let r0 = &src_buf[(y * 2) * src_stride..(y * 2 + 1) * src_stride];
+                    let r1 = &src_buf[(y * 2 + 1) * src_stride..(y * 2 + 2) * src_stride];
+                    for ((out, p0), p1) in dst_row
+                        .chunks_exact_mut(4)
+                        .zip(r0.chunks_exact(8))
+                        .zip(r1.chunks_exact(8))
+                    {
+                        out[0] = ((p0[0] as u16 + p0[4] as u16 + p1[0] as u16 + p1[4] as u16 + 2) >> 2) as u8;
+                        out[1] = ((p0[1] as u16 + p0[5] as u16 + p1[1] as u16 + p1[5] as u16 + 2) >> 2) as u8;
+                        out[2] = ((p0[2] as u16 + p0[6] as u16 + p1[2] as u16 + p1[6] as u16 + 2) >> 2) as u8;
+                        out[3] = ((p0[3] as u16 + p0[7] as u16 + p1[3] as u16 + p1[7] as u16 + 2) >> 2) as u8;
                     }
                 }
-                let out_off = dst_start + (y * nw + x) * 4;
-                for c in 0..4 {
-                    mip_arena[out_off + c] = ((sum[c] + 2) >> 2) as u8;
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let bands = std::thread::available_parallelism()
+                    .map_or(1, |n| n.get())
+                    .min(4);
+                if bands > 1 && nw * nh >= 512 * 512 && nh >= 8 {
+                    let rows_per_band = (nh + bands - 1) / bands;
+                    let bytes_per_band = rows_per_band * dst_stride;
+                    let mut iter = dst_buf.chunks_mut(bytes_per_band);
+                    let first_band = iter.next();
+                    let rest_slots: Vec<(usize, std::sync::Mutex<Option<&mut [u8]>>)> = iter
+                        .enumerate()
+                        .map(|(i, band)| {
+                            ((i + 1) * rows_per_band, std::sync::Mutex::new(Some(band)))
+                        })
+                        .collect();
+                    std::thread::scope(|s| {
+                        for (y_start, slot) in &rest_slots {
+                            let y_start = *y_start;
+                            if std::thread::Builder::new()
+                                .spawn_scoped(s, move || {
+                                    if let Some(band) =
+                                        slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                                    {
+                                        downsample_band(band, y_start);
+                                    }
+                                })
+                                .is_err()
+                            {
+                                if let Some(band) =
+                                    slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                                {
+                                    downsample_band(band, y_start);
+                                }
+                            }
+                        }
+                        if let Some(band0) = first_band {
+                            downsample_band(band0, 0);
+                        }
+                    });
+                } else {
+                    downsample_band(dst_buf, 0);
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                downsample_band(dst_buf, 0);
+            }
+        } else {
+            for y in 0..nh {
+                let sy0 = (y * 2).min(prev_h - 1);
+                let sy1 = (y * 2 + 1).min(prev_h - 1);
+                let row0 = &src_buf[sy0 * prev_w * 4..(sy0 + 1) * prev_w * 4];
+                let row1 = &src_buf[sy1 * prev_w * 4..(sy1 + 1) * prev_w * 4];
+                let dst_row = &mut dst_buf[y * nw * 4..(y + 1) * nw * 4];
+                for x in 0..nw {
+                    let sx0 = (x * 2).min(prev_w - 1) * 4;
+                    let sx1 = (x * 2 + 1).min(prev_w - 1) * 4;
+                    let out = &mut dst_row[x * 4..x * 4 + 4];
+                    for c in 0..4 {
+                        let s = row0[sx0 + c] as u16
+                            + row0[sx1 + c] as u16
+                            + row1[sx0 + c] as u16
+                            + row1[sx1 + c] as u16;
+                        out[c] = ((s + 2) >> 2) as u8;
+                    }
                 }
             }
         }
@@ -955,10 +1054,8 @@ impl<B: GpuBackend> GpuEngine<B> {
         for &(mid, tid) in &key {
             let m = mid as usize;
             let Some(mesh) = handle.model.rig.meshes.get(m) else { continue };
-            let (Some(g), Some(pos)) = (&mesh.geometry, handle.evaluator.pose.vertices.get(m))
-            else {
-                continue;
-            };
+            let Some(g) = mesh.geometry.as_ref() else { continue };
+            let pos = handle.evaluator.pose.vertices_for(&handle.model.rig, m);
             if g.indices.is_empty() || pos.is_empty() {
                 continue;
             }
@@ -1027,9 +1124,10 @@ impl<B: GpuBackend> GpuEngine<B> {
         if opacity <= 0.0 {
             return;
         }
-        let (Some(g), Some(pos)) = (&mesh.geometry, handle.evaluator.pose.vertices.get(m)) else {
+        let Some(g) = mesh.geometry.as_ref() else {
             return;
         };
+        let pos = handle.evaluator.pose.vertices_for(&handle.model.rig, m);
         if g.indices.is_empty() || pos.is_empty() {
             return;
         }
@@ -1038,7 +1136,7 @@ impl<B: GpuBackend> GpuEngine<B> {
         if tid == 0 {
             return;
         }
-        let Some(bounds) = crate::hit::mesh_bounds(&handle.evaluator.pose, m) else { return };
+        let Some(bounds) = crate::hit::mesh_bounds_for(&handle.model.rig, &handle.evaluator.pose, m) else { return };
         let Some(mesh_sc) = project_bounds_to_scissor(bounds, view_tr, draw_w, draw_h) else {
             return;
         };
@@ -2214,10 +2312,16 @@ fn decode_scene_commands<'a>(words: &'a [u32]) -> Option<Vec<SceneCmd<'a>>> {
 
 pub(crate) enum EngineVariant {
     Software(GpuEngine<software::SoftwareBackend>),
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     Metal(GpuEngine<metal::MetalBackend>),
     #[cfg(target_os = "windows")]
     D3d12(GpuEngine<d3d12::D3d12Backend>),
+    #[cfg(target_os = "windows")]
+    D3d11(GpuEngine<d3d11::D3d11Backend>),
+    #[cfg(not(target_arch = "wasm32"))]
+    OpenGl(GpuEngine<opengl::OpenGlBackend>),
+    #[cfg(not(target_arch = "wasm32"))]
+    Vulkan(GpuEngine<vulkan::VulkanBackend>),
 }
 
 pub(crate) enum TargetVariant {
@@ -2225,7 +2329,7 @@ pub(crate) enum TargetVariant {
         inner: software::SoftwareTarget,
         scale: u32,
     },
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     Metal {
         inner: metal::MetalTarget,
         scale: u32,
@@ -2233,6 +2337,21 @@ pub(crate) enum TargetVariant {
     #[cfg(target_os = "windows")]
     D3d12 {
         inner: d3d12::D3d12Target,
+        scale: u32,
+    },
+    #[cfg(target_os = "windows")]
+    D3d11 {
+        inner: d3d11::D3d11Target,
+        scale: u32,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    OpenGl {
+        inner: opengl::OpenGlTarget,
+        scale: u32,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    Vulkan {
+        inner: vulkan::VulkanTarget,
         scale: u32,
     },
 }
@@ -2252,7 +2371,7 @@ impl GpuDevice {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub fn new_metal(device: u64, queue: u64) -> Result<Self, String> {
         let backend = metal::MetalBackend::new(device, queue)?;
         Ok(Self {
@@ -2260,9 +2379,9 @@ impl GpuDevice {
         })
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     pub fn new_metal(_device: u64, _queue: u64) -> Result<Self, String> {
-        Err("Metal GPU backend is only available on macOS".to_string())
+        Err("Metal GPU backend is only available on macOS and iOS".to_string())
     }
 
     #[cfg(target_os = "windows")]
@@ -2278,23 +2397,82 @@ impl GpuDevice {
         Err("Direct3D 12 GPU backend is only available on Windows".to_string())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new_opengl(
+        loader: Option<GlGetProcAddress>,
+        user: *mut c_void,
+        is_gles: bool,
+    ) -> Result<Self, String> {
+        let backend = opengl::OpenGlBackend::new(loader, user, is_gles)?;
+        Ok(Self {
+            engine: EngineVariant::OpenGl(GpuEngine::new(backend)),
+        })
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn new_opengl(
+        _loader: Option<GlGetProcAddress>,
+        _user: *mut c_void,
+        _is_gles: bool,
+    ) -> Result<Self, String> {
+        Err("OpenGL GPU backend is not available on wasm32".to_string())
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn new_d3d11(device: u64, context: u64) -> Result<Self, String> {
+        let backend = d3d11::D3d11Backend::new(device, context)?;
+        Ok(Self {
+            engine: EngineVariant::D3d11(GpuEngine::new(backend)),
+        })
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    pub fn new_d3d11(_device: u64, _context: u64) -> Result<Self, String> {
+        Err("Direct3D 11 GPU backend is only available on Windows".to_string())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new_vulkan(init: Option<&VulkanInit>) -> Result<Self, String> {
+        let backend = vulkan::VulkanBackend::new(init)?;
+        Ok(Self {
+            engine: EngineVariant::Vulkan(GpuEngine::new(backend)),
+        })
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn new_vulkan(_init: Option<&VulkanInit>) -> Result<Self, String> {
+        Err("Vulkan GPU backend is not available on wasm32".to_string())
+    }
+
     pub fn backend_kind(&self) -> i32 {
         match &self.engine {
             EngineVariant::Software(e) => e.backend.backend_kind(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             EngineVariant::Metal(e) => e.backend.backend_kind(),
             #[cfg(target_os = "windows")]
             EngineVariant::D3d12(e) => e.backend.backend_kind(),
+            #[cfg(target_os = "windows")]
+            EngineVariant::D3d11(e) => e.backend.backend_kind(),
+            #[cfg(not(target_arch = "wasm32"))]
+            EngineVariant::OpenGl(e) => e.backend.backend_kind(),
+            #[cfg(not(target_arch = "wasm32"))]
+            EngineVariant::Vulkan(e) => e.backend.backend_kind(),
         }
     }
 
     pub fn adapter_name_cstr(&self) -> &CStr {
         match &self.engine {
             EngineVariant::Software(e) => e.backend.adapter_name_cstr(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             EngineVariant::Metal(e) => e.backend.adapter_name_cstr(),
             #[cfg(target_os = "windows")]
             EngineVariant::D3d12(e) => e.backend.adapter_name_cstr(),
+            #[cfg(target_os = "windows")]
+            EngineVariant::D3d11(e) => e.backend.adapter_name_cstr(),
+            #[cfg(not(target_arch = "wasm32"))]
+            EngineVariant::OpenGl(e) => e.backend.adapter_name_cstr(),
+            #[cfg(not(target_arch = "wasm32"))]
+            EngineVariant::Vulkan(e) => e.backend.adapter_name_cstr(),
         }
     }
 
@@ -2311,12 +2489,24 @@ impl GpuDevice {
             EngineVariant::Software(e) => {
                 e.upload_texture(pixels, width, height, format, mipmaps, filtering)
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             EngineVariant::Metal(e) => {
                 e.upload_texture(pixels, width, height, format, mipmaps, filtering)
             }
             #[cfg(target_os = "windows")]
             EngineVariant::D3d12(e) => {
+                e.upload_texture(pixels, width, height, format, mipmaps, filtering)
+            }
+            #[cfg(target_os = "windows")]
+            EngineVariant::D3d11(e) => {
+                e.upload_texture(pixels, width, height, format, mipmaps, filtering)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            EngineVariant::OpenGl(e) => {
+                e.upload_texture(pixels, width, height, format, mipmaps, filtering)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            EngineVariant::Vulkan(e) => {
                 e.upload_texture(pixels, width, height, format, mipmaps, filtering)
             }
         }
@@ -2334,30 +2524,48 @@ impl GpuDevice {
     ) -> bool {
         match &mut self.engine {
             EngineVariant::Software(e) => e.update_texture(tex_id, x, y, w, h, pixels, format),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             EngineVariant::Metal(e) => e.update_texture(tex_id, x, y, w, h, pixels, format),
             #[cfg(target_os = "windows")]
             EngineVariant::D3d12(e) => e.update_texture(tex_id, x, y, w, h, pixels, format),
+            #[cfg(target_os = "windows")]
+            EngineVariant::D3d11(e) => e.update_texture(tex_id, x, y, w, h, pixels, format),
+            #[cfg(not(target_arch = "wasm32"))]
+            EngineVariant::OpenGl(e) => e.update_texture(tex_id, x, y, w, h, pixels, format),
+            #[cfg(not(target_arch = "wasm32"))]
+            EngineVariant::Vulkan(e) => e.update_texture(tex_id, x, y, w, h, pixels, format),
         }
     }
 
     pub fn set_texture_filtering(&mut self, tex_id: u32, filtering: i32) -> bool {
         match &mut self.engine {
             EngineVariant::Software(e) => e.backend.set_texture_filtering(tex_id, filtering),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             EngineVariant::Metal(e) => e.backend.set_texture_filtering(tex_id, filtering),
             #[cfg(target_os = "windows")]
             EngineVariant::D3d12(e) => e.backend.set_texture_filtering(tex_id, filtering),
+            #[cfg(target_os = "windows")]
+            EngineVariant::D3d11(e) => e.backend.set_texture_filtering(tex_id, filtering),
+            #[cfg(not(target_arch = "wasm32"))]
+            EngineVariant::OpenGl(e) => e.backend.set_texture_filtering(tex_id, filtering),
+            #[cfg(not(target_arch = "wasm32"))]
+            EngineVariant::Vulkan(e) => e.backend.set_texture_filtering(tex_id, filtering),
         }
     }
 
     pub fn free_texture(&mut self, tex_id: u32) {
         match &mut self.engine {
             EngineVariant::Software(e) => e.backend.free_texture(tex_id),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             EngineVariant::Metal(e) => e.backend.free_texture(tex_id),
             #[cfg(target_os = "windows")]
             EngineVariant::D3d12(e) => e.backend.free_texture(tex_id),
+            #[cfg(target_os = "windows")]
+            EngineVariant::D3d11(e) => e.backend.free_texture(tex_id),
+            #[cfg(not(target_arch = "wasm32"))]
+            EngineVariant::OpenGl(e) => e.backend.free_texture(tex_id),
+            #[cfg(not(target_arch = "wasm32"))]
+            EngineVariant::Vulkan(e) => e.backend.free_texture(tex_id),
         }
     }
 
@@ -2370,20 +2578,32 @@ impl GpuDevice {
     ) -> bool {
         match &mut self.engine {
             EngineVariant::Software(e) => e.sync_mesh(mesh_id, positions, uvs, indices),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             EngineVariant::Metal(e) => e.sync_mesh(mesh_id, positions, uvs, indices),
             #[cfg(target_os = "windows")]
             EngineVariant::D3d12(e) => e.sync_mesh(mesh_id, positions, uvs, indices),
+            #[cfg(target_os = "windows")]
+            EngineVariant::D3d11(e) => e.sync_mesh(mesh_id, positions, uvs, indices),
+            #[cfg(not(target_arch = "wasm32"))]
+            EngineVariant::OpenGl(e) => e.sync_mesh(mesh_id, positions, uvs, indices),
+            #[cfg(not(target_arch = "wasm32"))]
+            EngineVariant::Vulkan(e) => e.sync_mesh(mesh_id, positions, uvs, indices),
         }
     }
 
     pub fn free_mesh(&mut self, mesh_id: u32) {
         match &mut self.engine {
             EngineVariant::Software(e) => e.free_mesh(mesh_id),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             EngineVariant::Metal(e) => e.free_mesh(mesh_id),
             #[cfg(target_os = "windows")]
             EngineVariant::D3d12(e) => e.free_mesh(mesh_id),
+            #[cfg(target_os = "windows")]
+            EngineVariant::D3d11(e) => e.free_mesh(mesh_id),
+            #[cfg(not(target_arch = "wasm32"))]
+            EngineVariant::OpenGl(e) => e.free_mesh(mesh_id),
+            #[cfg(not(target_arch = "wasm32"))]
+            EngineVariant::Vulkan(e) => e.free_mesh(mesh_id),
         }
     }
 
@@ -2395,7 +2615,7 @@ impl GpuDevice {
                     scale: 1,
                 },
             }),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             EngineVariant::Metal(e) => Some(GpuRenderTarget {
                 target: TargetVariant::Metal {
                     inner: e.backend.create_target()?,
@@ -2405,6 +2625,27 @@ impl GpuDevice {
             #[cfg(target_os = "windows")]
             EngineVariant::D3d12(e) => Some(GpuRenderTarget {
                 target: TargetVariant::D3d12 {
+                    inner: e.backend.create_target()?,
+                    scale: 1,
+                },
+            }),
+            #[cfg(target_os = "windows")]
+            EngineVariant::D3d11(e) => Some(GpuRenderTarget {
+                target: TargetVariant::D3d11 {
+                    inner: e.backend.create_target()?,
+                    scale: 1,
+                },
+            }),
+            #[cfg(not(target_arch = "wasm32"))]
+            EngineVariant::OpenGl(e) => Some(GpuRenderTarget {
+                target: TargetVariant::OpenGl {
+                    inner: e.backend.create_target()?,
+                    scale: 1,
+                },
+            }),
+            #[cfg(not(target_arch = "wasm32"))]
+            EngineVariant::Vulkan(e) => Some(GpuRenderTarget {
+                target: TargetVariant::Vulkan {
                     inner: e.backend.create_target()?,
                     scale: 1,
                 },
@@ -2426,7 +2667,7 @@ impl GpuDevice {
                 *sc = info.effective_scale;
                 Some(info)
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             (EngineVariant::Metal(e), TargetVariant::Metal { inner, scale: sc }) => {
                 let info = e.backend.ensure_target(inner, width, height, samples, scale)?;
                 *sc = info.effective_scale;
@@ -2434,6 +2675,24 @@ impl GpuDevice {
             }
             #[cfg(target_os = "windows")]
             (EngineVariant::D3d12(e), TargetVariant::D3d12 { inner, scale: sc }) => {
+                let info = e.backend.ensure_target(inner, width, height, samples, scale)?;
+                *sc = info.effective_scale;
+                Some(info)
+            }
+            #[cfg(target_os = "windows")]
+            (EngineVariant::D3d11(e), TargetVariant::D3d11 { inner, scale: sc }) => {
+                let info = e.backend.ensure_target(inner, width, height, samples, scale)?;
+                *sc = info.effective_scale;
+                Some(info)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            (EngineVariant::OpenGl(e), TargetVariant::OpenGl { inner, scale: sc }) => {
+                let info = e.backend.ensure_target(inner, width, height, samples, scale)?;
+                *sc = info.effective_scale;
+                Some(info)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            (EngineVariant::Vulkan(e), TargetVariant::Vulkan { inner, scale: sc }) => {
                 let info = e.backend.ensure_target(inner, width, height, samples, scale)?;
                 *sc = info.effective_scale;
                 Some(info)
@@ -2448,12 +2707,24 @@ impl GpuDevice {
             (EngineVariant::Software(e), TargetVariant::Software { inner, .. }) => {
                 e.backend.notify_target_state(inner, native_state);
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             (EngineVariant::Metal(e), TargetVariant::Metal { inner, .. }) => {
                 e.backend.notify_target_state(inner, native_state);
             }
             #[cfg(target_os = "windows")]
             (EngineVariant::D3d12(e), TargetVariant::D3d12 { inner, .. }) => {
+                e.backend.notify_target_state(inner, native_state);
+            }
+            #[cfg(target_os = "windows")]
+            (EngineVariant::D3d11(e), TargetVariant::D3d11 { inner, .. }) => {
+                e.backend.notify_target_state(inner, native_state);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            (EngineVariant::OpenGl(e), TargetVariant::OpenGl { inner, .. }) => {
+                e.backend.notify_target_state(inner, native_state);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            (EngineVariant::Vulkan(e), TargetVariant::Vulkan { inner, .. }) => {
                 e.backend.notify_target_state(inner, native_state);
             }
             #[allow(unreachable_patterns)]
@@ -2472,12 +2743,24 @@ impl GpuDevice {
             (EngineVariant::Software(e), TargetVariant::Software { inner, .. }) => {
                 e.backend.read_target_pixels(inner, width, height, out_rgba_premul)
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             (EngineVariant::Metal(e), TargetVariant::Metal { inner, .. }) => {
                 e.backend.read_target_pixels(inner, width, height, out_rgba_premul)
             }
             #[cfg(target_os = "windows")]
             (EngineVariant::D3d12(e), TargetVariant::D3d12 { inner, .. }) => {
+                e.backend.read_target_pixels(inner, width, height, out_rgba_premul)
+            }
+            #[cfg(target_os = "windows")]
+            (EngineVariant::D3d11(e), TargetVariant::D3d11 { inner, .. }) => {
+                e.backend.read_target_pixels(inner, width, height, out_rgba_premul)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            (EngineVariant::OpenGl(e), TargetVariant::OpenGl { inner, .. }) => {
+                e.backend.read_target_pixels(inner, width, height, out_rgba_premul)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            (EngineVariant::Vulkan(e), TargetVariant::Vulkan { inner, .. }) => {
                 e.backend.read_target_pixels(inner, width, height, out_rgba_premul)
             }
             #[allow(unreachable_patterns)]
@@ -2490,12 +2773,24 @@ impl GpuDevice {
             (EngineVariant::Software(e), TargetVariant::Software { inner, .. }) => {
                 e.backend.destroy_target(inner)
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             (EngineVariant::Metal(e), TargetVariant::Metal { inner, .. }) => {
                 e.backend.destroy_target(inner)
             }
             #[cfg(target_os = "windows")]
             (EngineVariant::D3d12(e), TargetVariant::D3d12 { inner, .. }) => {
+                e.backend.destroy_target(inner)
+            }
+            #[cfg(target_os = "windows")]
+            (EngineVariant::D3d11(e), TargetVariant::D3d11 { inner, .. }) => {
+                e.backend.destroy_target(inner)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            (EngineVariant::OpenGl(e), TargetVariant::OpenGl { inner, .. }) => {
+                e.backend.destroy_target(inner)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            (EngineVariant::Vulkan(e), TargetVariant::Vulkan { inner, .. }) => {
                 e.backend.destroy_target(inner)
             }
             #[allow(unreachable_patterns)]
@@ -2519,12 +2814,24 @@ impl GpuDevice {
             (EngineVariant::Software(e), TargetVariant::Software { inner, scale: ts }) => {
                 e.draw_rig(inner, *ts, handle, page_textures, width, height, scale, offset_x, offset_y)
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             (EngineVariant::Metal(e), TargetVariant::Metal { inner, scale: ts }) => {
                 e.draw_rig(inner, *ts, handle, page_textures, width, height, scale, offset_x, offset_y)
             }
             #[cfg(target_os = "windows")]
             (EngineVariant::D3d12(e), TargetVariant::D3d12 { inner, scale: ts }) => {
+                e.draw_rig(inner, *ts, handle, page_textures, width, height, scale, offset_x, offset_y)
+            }
+            #[cfg(target_os = "windows")]
+            (EngineVariant::D3d11(e), TargetVariant::D3d11 { inner, scale: ts }) => {
+                e.draw_rig(inner, *ts, handle, page_textures, width, height, scale, offset_x, offset_y)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            (EngineVariant::OpenGl(e), TargetVariant::OpenGl { inner, scale: ts }) => {
+                e.draw_rig(inner, *ts, handle, page_textures, width, height, scale, offset_x, offset_y)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            (EngineVariant::Vulkan(e), TargetVariant::Vulkan { inner, scale: ts }) => {
                 e.draw_rig(inner, *ts, handle, page_textures, width, height, scale, offset_x, offset_y)
             }
             #[allow(unreachable_patterns)]
@@ -2544,12 +2851,24 @@ impl GpuDevice {
             (EngineVariant::Software(e), TargetVariant::Software { inner, scale: ts }) => {
                 e.draw_canvas_scene(inner, *ts, width, height, pixel_transform_4, commands_words)
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             (EngineVariant::Metal(e), TargetVariant::Metal { inner, scale: ts }) => {
                 e.draw_canvas_scene(inner, *ts, width, height, pixel_transform_4, commands_words)
             }
             #[cfg(target_os = "windows")]
             (EngineVariant::D3d12(e), TargetVariant::D3d12 { inner, scale: ts }) => {
+                e.draw_canvas_scene(inner, *ts, width, height, pixel_transform_4, commands_words)
+            }
+            #[cfg(target_os = "windows")]
+            (EngineVariant::D3d11(e), TargetVariant::D3d11 { inner, scale: ts }) => {
+                e.draw_canvas_scene(inner, *ts, width, height, pixel_transform_4, commands_words)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            (EngineVariant::OpenGl(e), TargetVariant::OpenGl { inner, scale: ts }) => {
+                e.draw_canvas_scene(inner, *ts, width, height, pixel_transform_4, commands_words)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            (EngineVariant::Vulkan(e), TargetVariant::Vulkan { inner, scale: ts }) => {
                 e.draw_canvas_scene(inner, *ts, width, height, pixel_transform_4, commands_words)
             }
             #[allow(unreachable_patterns)]
@@ -2563,11 +2882,11 @@ pub fn probe_skiko_metal(
     out_device: &mut u64,
     out_queue: &mut u64,
 ) -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         metal::probe_skiko_metal(metal_device_obj, out_device, out_queue)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     {
         let _ = (metal_device_obj, out_device, out_queue);
         false

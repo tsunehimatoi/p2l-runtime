@@ -1,12 +1,11 @@
 [package]
 name = "p2l-runtime"
-version = "1.7.0"
+version = "1.8.0"
 edition = "2021"
 # The oldest rustc the dependencies build with (ruzstd 0.8 needs 1.87). The app build skips the runtime below it.
 rust-version = "1.87"
 license = "MIT"
 repository = "https://github.com/tsunehimatoi/p2l-runtime"
-homepage = "https://github.com/tsunehimatoi/p2l-runtime"
 readme = "README.md"
 keywords = ["live2d", "2d", "rig", "animation", "p2lrt"]
 categories = ["game-development", "graphics", "multimedia"]

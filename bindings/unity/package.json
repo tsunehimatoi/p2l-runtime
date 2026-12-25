@@ -1,6 +1,6 @@
 {
   "name": "com.psd2live.runtime",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "displayName": "PSD2Live Runtime (p2lrt)",
   "description": "MIT-licensed runtime for playing .p2lrt rigs compiled by PSD2Live in Unity.",
   "unity": "2021.3",

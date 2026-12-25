@@ -16,7 +16,7 @@ use crate::pose::PosePlayer;
 use crate::rig::{Child, Composite, CurveTarget, GuiLabel, RenderGroup, RenderNode, Rig, TextureKind};
 use std::any::Any;
 use std::cell::OnceCell;
-use std::ffi::{c_char, CStr, CString};
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::ptr;
@@ -26,7 +26,9 @@ use std::sync::Arc;
 /// The ABI version, `p2l_abi_version`: the major changes when a function changes or goes, the minor when
 /// functions are added. Kept equal to `P2L_ABI_VERSION_MAJOR` / `_MINOR` in the header.
 pub const ABI_MAJOR: u32 = 1;
-pub const ABI_MINOR: u32 = 7;
+pub const ABI_MINOR: u32 = 8;
+
+pub use crate::gpu::{GlGetProcAddress, VulkanInit};
 
 /// `p2l_model_kind` values.
 pub const MODEL_NONE: i32 = 0;
@@ -83,6 +85,9 @@ pub struct Model {
     cubism: Option<crate::cubism::CubismModelData>,
     /// Fitted skinning for each SKIN/EXACT_LINKS combination, initialized by a host's preparation thread.
     skinning: [std::sync::OnceLock<Arc<crate::advanced::PreparedSkinning>>; 4],
+    /// Static per-model evaluation plan (precomputed inverse bind matrices and parameter dependency tables),
+    /// shared read-only across all rig handles created from this model.
+    eval_plan: std::sync::OnceLock<Arc<crate::eval::EvalPlan>>,
     parameter_ids: Vec<CString>,
     parameter_names: Vec<CString>,
     mesh_ids: Vec<CString>,
@@ -236,6 +241,7 @@ impl Model {
             #[cfg(feature = "cubism-host")]
             cubism: None,
             skinning: std::array::from_fn(|_| std::sync::OnceLock::new()),
+            eval_plan: std::sync::OnceLock::new(),
             parameter_ids: c_strings(rig.parameters.iter().map(|p| &p.id)),
             parameter_names: c_strings(rig.parameters.iter().map(|p| &p.name)),
             mesh_ids: c_strings(rig.meshes.iter().map(|m| &m.id)),
@@ -474,8 +480,9 @@ impl Handle {
         let mut physics = Physics::new(rig);
         #[cfg(feature = "cubism-host")]
         if let Some(c) = &model.cubism {
-            physics.wind = c.initial_wind;
+            physics.wind = (c.initial_wind.0, -c.initial_wind.1);
         }
+        let eval_plan = model.eval_plan.get_or_init(|| Arc::new(crate::eval::EvalPlan::build(rig))).clone();
         let mut handle = Handle {
             #[cfg(feature = "cubism-host")]
             cubism,
@@ -487,7 +494,7 @@ impl Handle {
             external_spring: ExternalSpring::default(),
             advanced: Advanced::new(),
             failure: OnceCell::new(),
-            evaluator: Evaluator::new(),
+            evaluator: Evaluator::with_plan(rig, eval_plan),
             layers: vec![Layer::new()],
             events: Vec::new(),
             opacity: 1.0,
@@ -630,8 +637,9 @@ fn f32_slice_bits_differ(a: &[f32], b: &[f32]) -> bool {
 
 /// Sets each mesh's MESH_* bits from the pose against the one shown before (everything changed the first time).
 fn track_changes(h: &mut Handle) {
+    let rig = &h.model.rig;
     let pose = &h.evaluator.pose;
-    let n = h.model.rig.meshes.len();
+    let n = rig.meshes.len();
     let shown = &mut h.shown;
     shown.place_scratch.clear();
     shown.place_scratch.resize(n, -1i64);
@@ -651,17 +659,14 @@ fn track_changes(h: &mut Handle) {
         let place_m = shown.place_scratch[m];
         let visible = place_m >= 0 && opacity > 0.0;
         let mut bits = if visible { MESH_VISIBLE } else { 0 };
+        let cur_verts = pose.vertices_for(rig, m);
         if first {
             bits |= MESH_VISIBILITY_CHANGED | MESH_OPACITY_CHANGED | MESH_DRAW_ORDER_CHANGED | MESH_RENDER_ORDER_CHANGED | MESH_VERTICES_CHANGED | MESH_COLORS_CHANGED;
-            if let Some(v) = pose.vertices.get(m) {
-                shown.vertices[m].clone_from(v);
-            } else {
-                shown.vertices[m].clear();
-            }
+            shown.vertices[m].clear();
+            shown.vertices[m].extend_from_slice(cur_verts);
         } else {
             let was_visible = shown.place[m] >= 0 && shown.opacity[m] > 0.0;
             let changed = |bit: u32, differs: bool| if differs { bit } else { 0 };
-            let cur_verts = pose.vertices.get(m).map_or(&[][..], |v| &v[..]);
             let verts_differ = f32_slice_bits_differ(cur_verts, &shown.vertices[m]);
             if verts_differ {
                 shown.vertices[m].clear();
@@ -1813,7 +1818,14 @@ pub unsafe extern "C" fn p2l_mesh_name(handle: *const Handle, index: u32) -> *co
 
 #[no_mangle]
 pub unsafe extern "C" fn p2l_mesh_vertex_count(handle: *const Handle, index: u32) -> u32 {
-    with!(handle, 0, |h| h.model.rig.meshes.get(index as usize).map_or(0, |m| m.vertex_count() as u32))
+    with!(handle, 0, |h| {
+        let i = index as usize;
+        if i >= h.model.rig.meshes.len() {
+            return 0;
+        }
+        let host = h.model.rig.host_mesh_index(i);
+        h.model.rig.meshes.get(host).map_or(0, |m| m.vertex_count() as u32)
+    })
 }
 
 /// Texture coordinates, two per vertex.
@@ -1877,7 +1889,14 @@ pub unsafe extern "C" fn p2l_mesh_masks(handle: *const Handle, index: u32, out: 
 /// Deformed vertices in canvas pixels (y down), two per vertex, from the last evaluation.
 #[no_mangle]
 pub unsafe extern "C" fn p2l_mesh_vertices(handle: *const Handle, index: u32) -> *const f32 {
-    with!(handle, ptr::null(), |h| h.evaluator.pose.vertices.get(index as usize).map_or(ptr::null(), |v| v.as_ptr()))
+    with!(handle, ptr::null(), |h| {
+        let i = index as usize;
+        if i >= h.model.rig.meshes.len() {
+            return ptr::null();
+        }
+        let host = h.model.rig.host_mesh_index(i);
+        h.evaluator.pose.vertices.get(host).map_or(ptr::null(), |v| v.as_ptr())
+    })
 }
 
 /// The mesh's opacity at the last evaluation; NaN for no such mesh.
@@ -2380,7 +2399,7 @@ pub unsafe extern "C" fn p2l_mesh_bounds(
     max_y: *mut f32,
 ) -> bool {
     with!(handle, false, |h| {
-        let Some([x0, y0, x1, y1]) = crate::hit::mesh_bounds(&h.evaluator.pose, index as usize) else {
+        let Some([x0, y0, x1, y1]) = crate::hit::mesh_bounds_for(&h.model.rig, &h.evaluator.pose, index as usize) else {
             return false;
         };
         put(min_x, x0);
@@ -2936,7 +2955,7 @@ pub unsafe extern "C" fn p2l_frame_telemetry(
             | MESH_COLORS_CHANGED;
         for (m, &bits) in h.changes.iter().enumerate() {
             if bits & change_mask != 0 {
-                if let Some([x0, y0, x1, y1]) = crate::hit::mesh_bounds(&h.evaluator.pose, m) {
+                if let Some([x0, y0, x1, y1]) = crate::hit::mesh_bounds_for(&h.model.rig, &h.evaluator.pose, m) {
                     min_x = min_x.min(x0);
                     min_y = min_y.min(y0);
                     max_x = max_x.max(x1);
@@ -2974,7 +2993,7 @@ pub extern "C" fn p2l_abi_version() -> u32 {
     ABI_MAJOR << 16 | ABI_MINOR
 }
 
-// --- native multi-platform GPU renderer (ABI 1.7) ---
+// --- native multi-platform GPU renderer (ABI 1.7 / 1.8) ---
 
 #[no_mangle]
 pub unsafe extern "C" fn p2l_gpu_probe_skiko_metal(
@@ -3063,6 +3082,90 @@ pub unsafe extern "C" fn p2l_gpu_create_d3d12(
 ) -> *mut crate::gpu::GpuDevice {
     match panic::catch_unwind(AssertUnwindSafe(|| {
         crate::gpu::GpuDevice::new_d3d12(d3d12_device, d3d12_command_queue)
+    })) {
+        Ok(Ok(dev)) => Box::into_raw(Box::new(dev)),
+        Ok(Err(msg)) => {
+            write_error(&msg, error, error_capacity);
+            ptr::null_mut()
+        }
+        Err(payload) => {
+            write_error(&panic_message(payload.as_ref()), error, error_capacity);
+            ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn p2l_gpu_create_opengl(
+    loader: Option<GlGetProcAddress>,
+    user: *mut c_void,
+    is_gles: bool,
+    error: *mut c_char,
+    error_capacity: usize,
+) -> *mut crate::gpu::GpuDevice {
+    match panic::catch_unwind(AssertUnwindSafe(|| {
+        crate::gpu::GpuDevice::new_opengl(loader, user, is_gles)
+    })) {
+        Ok(Ok(dev)) => Box::into_raw(Box::new(dev)),
+        Ok(Err(msg)) => {
+            write_error(&msg, error, error_capacity);
+            ptr::null_mut()
+        }
+        Err(payload) => {
+            write_error(&panic_message(payload.as_ref()), error, error_capacity);
+            ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn p2l_gpu_create_d3d11(
+    d3d11_device: u64,
+    d3d11_context: u64,
+    error: *mut c_char,
+    error_capacity: usize,
+) -> *mut crate::gpu::GpuDevice {
+    match panic::catch_unwind(AssertUnwindSafe(|| {
+        crate::gpu::GpuDevice::new_d3d11(d3d11_device, d3d11_context)
+    })) {
+        Ok(Ok(dev)) => Box::into_raw(Box::new(dev)),
+        Ok(Err(msg)) => {
+            write_error(&msg, error, error_capacity);
+            ptr::null_mut()
+        }
+        Err(payload) => {
+            write_error(&panic_message(payload.as_ref()), error, error_capacity);
+            ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn p2l_gpu_create_vulkan(
+    init: *const VulkanInit,
+    error: *mut c_char,
+    error_capacity: usize,
+) -> *mut crate::gpu::GpuDevice {
+    match panic::catch_unwind(AssertUnwindSafe(|| {
+        let init_ref = if init.is_null() {
+            None
+        } else {
+            let expected = std::mem::size_of::<VulkanInit>();
+            let struct_size = ptr::addr_of!((*init).struct_size).read_unaligned() as usize;
+            if struct_size != 0 && struct_size < expected {
+                return Err(format!(
+                    "VulkanInit.struct_size ({struct_size}) is smaller than required size ({expected})"
+                ));
+            }
+            if (init as usize) % std::mem::align_of::<VulkanInit>() != 0 {
+                return Err(format!(
+                    "VulkanInit pointer is misaligned (required {}-byte alignment)",
+                    std::mem::align_of::<VulkanInit>()
+                ));
+            }
+            Some(&*init)
+        };
+        crate::gpu::GpuDevice::new_vulkan(init_ref)
     })) {
         Ok(Ok(dev)) => Box::into_raw(Box::new(dev)),
         Ok(Err(msg)) => {
@@ -3391,3 +3494,80 @@ pub unsafe extern "C" fn p2l_gpu_draw_canvas_scene(
 #[cfg(test)]
 #[path = "ffi_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod vulkan_init_tests {
+    use super::*;
+
+    #[test]
+    fn vulkan_create_rejects_undersized_struct_size_without_ub() {
+        // 4-byte allocation: only `struct_size` exists; dereferencing full `VulkanInit` would be UB.
+        let small_4: u32 = 4;
+        let mut err = [0 as c_char; 256];
+        let dev = unsafe {
+            p2l_gpu_create_vulkan(
+                (&small_4 as *const u32).cast::<VulkanInit>(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert!(dev.is_null());
+        let msg = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy();
+        assert!(
+            msg.contains("struct_size") && msg.contains('4'),
+            "unexpected error for 4-byte struct_size: {msg}"
+        );
+
+        // 16-byte allocation: larger than u32, still smaller than VulkanInit.
+        #[repr(C)]
+        struct SmallInit16 {
+            struct_size: u32,
+            _rest: [u32; 3],
+        }
+        let small_16 = SmallInit16 {
+            struct_size: std::mem::size_of::<SmallInit16>() as u32,
+            _rest: [0; 3],
+        };
+        err.fill(0);
+        let dev = unsafe {
+            p2l_gpu_create_vulkan(
+                (&small_16 as *const SmallInit16).cast::<VulkanInit>(),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert!(dev.is_null());
+        let msg = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy();
+        assert!(
+            msg.contains("struct_size") && msg.contains("16"),
+            "unexpected error for 16-byte struct_size: {msg}"
+        );
+
+        // Boundary case: size_of::<VulkanInit>() - 1, plus null error buffer tolerance.
+        let almost = (std::mem::size_of::<VulkanInit>() - 1) as u32;
+        let dev = unsafe {
+            p2l_gpu_create_vulkan(
+                (&almost as *const u32).cast::<VulkanInit>(),
+                ptr::null_mut(),
+                0,
+            )
+        };
+        assert!(dev.is_null());
+    }
+
+    #[test]
+    fn vulkan_create_rejects_misaligned_init_pointer() {
+        #[repr(align(16))]
+        struct AlignedBuf([u8; std::mem::size_of::<VulkanInit>() + 16]);
+        let buf = AlignedBuf([0u8; std::mem::size_of::<VulkanInit>() + 16]);
+        let misaligned = unsafe { buf.0.as_ptr().add(1) }.cast::<VulkanInit>();
+        let mut err = [0 as c_char; 256];
+        let dev = unsafe { p2l_gpu_create_vulkan(misaligned, err.as_mut_ptr(), err.len()) };
+        assert!(dev.is_null());
+        let msg = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy();
+        assert!(
+            msg.contains("misaligned"),
+            "unexpected error for misaligned init pointer: {msg}"
+        );
+    }
+}

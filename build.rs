@@ -11,6 +11,10 @@ use std::path::{Path, PathBuf};
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(p2l_linked_cubism_core)");
+    println!("cargo:rustc-check-cfg=cfg(p2l_precompiled_d3d12_shaders)");
+    println!("cargo:rustc-check-cfg=cfg(p2l_precompiled_metal_shaders)");
+    println!("cargo:rerun-if-changed=src/gpu/p2l_d3d12.hlsl");
+    println!("cargo:rerun-if-changed=src/gpu/p2l_metal.metal");
     println!("cargo:rerun-if-env-changed=CUBISM_SDK_ROOT");
     println!("cargo:rerun-if-env-changed=CUBISM_SDK_PATH");
     println!("cargo:rerun-if-env-changed=CUBISM_CORE_LIBRARY");
@@ -18,20 +22,42 @@ fn main() {
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let target_abi = env::var("CARGO_CFG_TARGET_ABI").unwrap_or_default();
 
-    // Native OS graphics libraries for `runtime/src/gpu/` (Metal on macOS, Direct3D 12 on Windows).
+    // Native OS graphics libraries for `runtime/src/gpu/` (Metal on macOS/iOS, Direct3D 12 on Windows;
+    // Direct3D 11, OpenGL/GLES, and Vulkan are loaded dynamically via their OS loaders).
     match target_os.as_str() {
-        "macos" => {
+        "macos" | "ios" => {
             println!("cargo:rustc-link-lib=framework=Metal");
             println!("cargo:rustc-link-lib=framework=Foundation");
             println!("cargo:rustc-link-lib=framework=QuartzCore");
             println!("cargo:rustc-link-lib=dylib=objc");
+            #[cfg(target_os = "macos")]
+            {
+                let sdk = if target_os == "ios" {
+                    if target_abi == "sim" || target_arch == "x86_64" {
+                        "iphonesimulator"
+                    } else {
+                        "iphoneos"
+                    }
+                } else {
+                    "macosx"
+                };
+                if precompile_metal_shaders(sdk) {
+                    println!("cargo:rustc-cfg=p2l_precompiled_metal_shaders");
+                }
+            }
         }
         "windows" => {
             println!("cargo:rustc-link-lib=dylib=d3d12");
             println!("cargo:rustc-link-lib=dylib=dxgi");
             println!("cargo:rustc-link-lib=dylib=user32");
             println!("cargo:rustc-link-lib=dylib=kernel32");
+            #[cfg(target_os = "windows")]
+            if precompile_d3d12_shaders() {
+                println!("cargo:rustc-cfg=p2l_precompiled_d3d12_shaders");
+            }
         }
         _ => {}
     }
@@ -67,7 +93,7 @@ fn main() {
         );
     };
 
-    let Some(found) = find_core_in_sdk(&root, &target_os, &target_arch, &link_pref) else {
+    let Some(found) = find_core_in_sdk(&root, &target_os, &target_arch, &target_env, &target_abi, &link_pref) else {
         panic!(
             "Could not locate a matching Live2DCubismCore library for {target_os}/{target_arch} under `{}`.\n\
              Set `CUBISM_CORE_LIBRARY` directly to the library file or verify your `CUBISM_SDK_ROOT`.",
@@ -100,7 +126,14 @@ fn emit_library_file(file: &Path, target_os: &str, link_pref: &str) {
     println!("cargo:rustc-link-lib={}={}", if is_static { "static" } else { "dylib" }, link_name);
 }
 
-fn find_core_in_sdk(root: &Path, target_os: &str, target_arch: &str, link_pref: &str) -> Option<PathBuf> {
+fn find_core_in_sdk(
+    root: &Path,
+    target_os: &str,
+    target_arch: &str,
+    target_env: &str,
+    target_abi: &str,
+    link_pref: &str,
+) -> Option<PathBuf> {
     let core_lib = if root.join("Core").join("lib").is_dir() {
         root.join("Core").join("lib")
     } else if root.join("lib").is_dir() {
@@ -111,7 +144,8 @@ fn find_core_in_sdk(root: &Path, target_os: &str, target_arch: &str, link_pref: 
 
     let prefer_static = link_pref == "static";
     let mut candidates: Vec<PathBuf> = Vec::new();
-    match target_os {
+    let effective_os = if target_env == "ohos" { "ohos" } else { target_os };
+    match effective_os {
         "linux" => {
             let arch = match target_arch {
                 "x86_64" => "x86_64",
@@ -127,6 +161,63 @@ fn find_core_in_sdk(root: &Path, target_os: &str, target_arch: &str, link_pref: 
             candidates.push(core_lib.join("linux").join(arch).join("libLive2DCubismCore.a"));
             candidates.push(core_lib.join("libLive2DCubismCore.so"));
             candidates.push(core_lib.join("libLive2DCubismCore.a"));
+        }
+        "android" => {
+            let abi = match target_arch {
+                "aarch64" => "arm64-v8a",
+                "arm" => "armeabi-v7a",
+                "x86_64" => "x86_64",
+                "x86" => "x86",
+                other => other,
+            };
+            if prefer_static {
+                candidates.push(core_lib.join("android").join(abi).join("libLive2DCubismCore.a"));
+            }
+            candidates.push(core_lib.join("android").join(abi).join("libLive2DCubismCore.so"));
+            candidates.push(core_lib.join("android").join(abi).join("libLive2DCubismCore.a"));
+            candidates.push(core_lib.join(abi).join("libLive2DCubismCore.so"));
+            candidates.push(core_lib.join("libLive2DCubismCore.so"));
+            candidates.push(core_lib.join("libLive2DCubismCore.a"));
+        }
+        "ohos" => {
+            let abi = match target_arch {
+                "aarch64" => "arm64-v8a",
+                "x86_64" => "x86_64",
+                "arm" => "armeabi-v7a",
+                other => other,
+            };
+            if prefer_static {
+                candidates.push(core_lib.join("ohos").join(abi).join("libLive2DCubismCore.a"));
+            }
+            candidates.push(core_lib.join("ohos").join(abi).join("libLive2DCubismCore.so"));
+            candidates.push(core_lib.join("ohos").join(abi).join("libLive2DCubismCore.a"));
+            candidates.push(core_lib.join(abi).join("libLive2DCubismCore.so"));
+            candidates.push(core_lib.join("libLive2DCubismCore.so"));
+            candidates.push(core_lib.join("libLive2DCubismCore.a"));
+        }
+        "ios" => {
+            let arch = match target_arch {
+                "aarch64" => "arm64",
+                "x86_64" => "x86_64",
+                other => other,
+            };
+            let release_dirs = if target_abi == "sim" || target_arch == "x86_64" {
+                ["Release-iphonesimulator", "Release-iphoneos"]
+            } else {
+                ["Release-iphoneos", "Release-iphonesimulator"]
+            };
+            candidates.push(core_lib.join("ios").join(arch).join("libLive2DCubismCore.a"));
+            for rel in release_dirs {
+                candidates.push(core_lib.join("ios").join(rel).join("libLive2DCubismCore.a"));
+            }
+            candidates.push(core_lib.join("ios").join("universal").join("libLive2DCubismCore.a"));
+            candidates.push(core_lib.join("ios").join("libLive2DCubismCore.a"));
+            if !prefer_static {
+                candidates.push(core_lib.join("ios").join(arch).join("libLive2DCubismCore.dylib"));
+                candidates.push(core_lib.join("ios").join("libLive2DCubismCore.dylib"));
+            }
+            candidates.push(core_lib.join("libLive2DCubismCore.a"));
+            candidates.push(core_lib.join("libLive2DCubismCore.dylib"));
         }
         "macos" => {
             let arch = match target_arch {
@@ -162,4 +253,132 @@ fn find_core_in_sdk(root: &Path, target_os: &str, target_arch: &str, link_pref: 
         _ => {}
     }
     candidates.into_iter().find(|p| p.is_file())
+}
+
+#[cfg(target_os = "windows")]
+fn precompile_d3d12_shaders() -> bool {
+    use std::ffi::{c_char, c_void, CStr};
+    use std::fs;
+    use std::ptr;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryA(name: *const c_char) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, proc_name: *const c_char) -> *mut c_void;
+    }
+
+    type D3DCompileFn = unsafe extern "system" fn(
+        *const c_void,
+        usize,
+        *const c_char,
+        *const c_void,
+        *const c_void,
+        *const c_char,
+        *const c_char,
+        u32,
+        u32,
+        *mut *mut c_void,
+        *mut *mut c_void,
+    ) -> i32;
+
+    let Ok(out_dir) = env::var("OUT_DIR") else { return false };
+    let Ok(manifest_dir) = env::var("CARGO_MANIFEST_DIR") else { return false };
+    let hlsl_path = PathBuf::from(&manifest_dir).join("src/gpu/p2l_d3d12.hlsl");
+    let Ok(src) = fs::read(&hlsl_path) else { return false };
+
+    let entries: &[(&CStr, &CStr, &str)] = &[
+        (c"p2l_mesh_vs", c"vs_5_0", "p2l_mesh_vs.dxbc"),
+        (c"p2l_mesh_fs", c"ps_5_0", "p2l_mesh_fs.dxbc"),
+        (c"p2l_fullscreen_vs", c"vs_5_0", "p2l_fullscreen_vs.dxbc"),
+        (c"p2l_composite_fs", c"ps_5_0", "p2l_composite_fs.dxbc"),
+        (c"p2l_line_vs", c"vs_5_0", "p2l_line_vs.dxbc"),
+        (c"p2l_line_fs", c"ps_5_0", "p2l_line_fs.dxbc"),
+        (c"p2l_point_vs", c"vs_5_0", "p2l_point_vs.dxbc"),
+        (c"p2l_point_fs", c"ps_5_0", "p2l_point_fs.dxbc"),
+        (c"p2l_downsample_fs", c"ps_5_0", "p2l_downsample_fs.dxbc"),
+    ];
+
+    unsafe {
+        let d3dc = LoadLibraryA(c"d3dcompiler_47.dll".as_ptr());
+        if d3dc.is_null() {
+            return false;
+        }
+        let proc = GetProcAddress(d3dc, c"D3DCompile".as_ptr());
+        if proc.is_null() {
+            return false;
+        }
+        let compile: D3DCompileFn = std::mem::transmute(proc);
+
+        for &(entry, profile, filename) in entries {
+            let mut code_blob: *mut c_void = ptr::null_mut();
+            let mut err_blob: *mut c_void = ptr::null_mut();
+            let hr = compile(
+                src.as_ptr() as *const c_void,
+                src.len(),
+                c"p2l_d3d12.hlsl".as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                entry.as_ptr(),
+                profile.as_ptr(),
+                1 << 15, // D3DCOMPILE_OPTIMIZATION_LEVEL3
+                0,
+                &mut code_blob,
+                &mut err_blob,
+            );
+            if !err_blob.is_null() {
+                let vt = *(err_blob as *const *const *const c_void);
+                let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*vt.add(2));
+                release(err_blob);
+            }
+            if hr < 0 || code_blob.is_null() {
+                return false;
+            }
+            let vt = *(code_blob as *const *const *const c_void);
+            let get_ptr: unsafe extern "system" fn(*mut c_void) -> *const c_void = std::mem::transmute(*vt.add(3));
+            let get_size: unsafe extern "system" fn(*mut c_void) -> usize = std::mem::transmute(*vt.add(4));
+            let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*vt.add(2));
+            let p = get_ptr(code_blob) as *const u8;
+            let n = get_size(code_blob);
+            let bytes = std::slice::from_raw_parts(p, n);
+            let out_path = PathBuf::from(&out_dir).join(filename);
+            if fs::write(&out_path, bytes).is_err() {
+                release(code_blob);
+                return false;
+            }
+            release(code_blob);
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "macos")]
+fn precompile_metal_shaders(sdk: &str) -> bool {
+    use std::process::Command;
+
+    let Ok(out_dir) = env::var("OUT_DIR") else { return false };
+    let Ok(manifest_dir) = env::var("CARGO_MANIFEST_DIR") else { return false };
+    let metal_src = PathBuf::from(&manifest_dir).join("src/gpu/p2l_metal.metal");
+    let air_path = PathBuf::from(&out_dir).join("p2l_metal.air");
+    let lib_path = PathBuf::from(&out_dir).join("p2l_metal.metallib");
+
+    let ok_air = Command::new("xcrun")
+        .args(["-sdk", sdk, "metal", "-O2", "-c"])
+        .arg(&metal_src)
+        .arg("-o")
+        .arg(&air_path)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok_air {
+        return false;
+    }
+
+    Command::new("xcrun")
+        .args(["-sdk", sdk, "metallib"])
+        .arg(&air_path)
+        .arg("-o")
+        .arg(&lib_path)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }

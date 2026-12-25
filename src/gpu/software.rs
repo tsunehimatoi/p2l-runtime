@@ -129,13 +129,59 @@ impl SoftwareBackend {
 }
 
 fn bgra8_to_rgba_f32(bgra: &[u8], out: &mut [f32]) {
-    let inv = 1.0f32 / 255.0f32;
-    for (src, dst) in bgra.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
-        dst[0] = src[2] as f32 * inv;
-        dst[1] = src[1] as f32 * inv;
-        dst[2] = src[0] as f32 * inv;
-        dst[3] = src[3] as f32 * inv;
+    let convert = |src_chunk: &[u8], dst_chunk: &mut [f32]| {
+        let inv = 1.0f32 / 255.0f32;
+        for (src, dst) in src_chunk.chunks_exact(4).zip(dst_chunk.chunks_exact_mut(4)) {
+            dst[0] = src[2] as f32 * inv;
+            dst[1] = src[1] as f32 * inv;
+            dst[2] = src[0] as f32 * inv;
+            dst[3] = src[3] as f32 * inv;
+        }
+    };
+    let n = bgra.len().min(out.len()) & !3;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let bands = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(4);
+        if bands > 1 && n >= 512 * 512 * 4 {
+            let pixels_per_band = ((n / 4) + bands - 1) / bands;
+            let band_len = pixels_per_band * 4;
+            let mut iter = bgra[..n]
+                .chunks(band_len)
+                .zip(out[..n].chunks_mut(band_len));
+            let first_band = iter.next();
+            let rest_slots: Vec<(&[u8], std::sync::Mutex<Option<&mut [f32]>>)> = iter
+                .map(|(src_band, dst_band)| (src_band, std::sync::Mutex::new(Some(dst_band))))
+                .collect();
+            std::thread::scope(|s| {
+                for (src_band, slot) in &rest_slots {
+                    let src_band = *src_band;
+                    if std::thread::Builder::new()
+                        .spawn_scoped(s, move || {
+                            if let Some(dst_band) =
+                                slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                            {
+                                convert(src_band, dst_band);
+                            }
+                        })
+                        .is_err()
+                    {
+                        if let Some(dst_band) =
+                            slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                        {
+                            convert(src_band, dst_band);
+                        }
+                    }
+                }
+                if let Some((src0, dst0)) = first_band {
+                    convert(src0, dst0);
+                }
+            });
+            return;
+        }
     }
+    convert(&bgra[..n], &mut out[..n]);
 }
 
 #[inline]

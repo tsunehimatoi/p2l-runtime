@@ -882,3 +882,192 @@ fn p2l_gpu_draw_rig_matches_p2l_render_across_isolated_groups_masks_and_extended
         p2l_rig_free(handle);
     }
 }
+
+#[test]
+fn dynamic_mesh_changes_and_shared_eval_plan_with_bones_and_overrides() {
+    // Two independent meshes: Mesh 0 is skinned by Bone 0 (parameter 0); Mesh 1 is static (under Part 0).
+    let bone0 = Bone {
+        id: "B0".into(),
+        name: "B0".into(),
+        parent: None,
+        part: None,
+        visible: true,
+        enabled: true,
+        flip_x: false,
+        flip_y: false,
+        rest_x: 0.0,
+        rest_y: 0.0,
+        rest_angle: 0.0,
+        length: 20.0,
+        pivot: Some(
+            Grid::new(
+                vec![Axis { parameter: 0, keys: vec![0.0, 1.0] }],
+                vec![
+                    (vec![0], Pivot { x: 0.0, y: 0.0, angle: 0.0, scale: 1.0 }),
+                    (vec![1], Pivot { x: 10.0, y: 0.0, angle: 45.0, scale: 1.0 }),
+                ],
+            )
+            .unwrap(),
+        ),
+        shapes: vec![],
+    };
+    let mut m0 = mesh("Skinned", None, vec![0.0, 0.0, 10.0, 0.0, 0.0, 10.0]);
+    m0.influences = vec![DeformInfluence {
+        source: InfluenceSource::Bone(0),
+        blend_mode: InfluenceBlendMode::SkinDqs,
+        intensity: 1.0,
+        weights: vec![1.0, 1.0, 1.0],
+        vertex_indices: vec![],
+        intensity_channels: vec![],
+        intensity_modulators: vec![],
+        source_rest_positions: None,
+        local_offsets: None,
+        local_shapes: vec![],
+    }];
+    let m1 = mesh("Static", None, vec![30.0, 0.0, 40.0, 0.0, 30.0, 10.0]);
+    let comp = Composite {
+        blend: 0, alpha_blend: 0, masked_by: vec![], masked_by_parts: vec![], invert_mask: false, opacity: 1.0, multiply: WHITE, screen: BLACK,
+    };
+    let mut r = rig(vec![parameter("Turn", 0.0, 1.0, 0.0)], vec![], vec![m0, m1]);
+    r.bones = vec![bone0];
+    r.transform_order = Rig::compute_transform_order(&r.deformers, &r.bones).unwrap();
+    r.parts = vec![Part {
+        id: "P1".into(), name: "P1".into(), visible: true, sketch: false, group_mode: 0, draw_order: 500,
+        children: vec![Child::Mesh(1)], channels: vec![], composite: comp, shapes: vec![],
+    }];
+    r.render.children = vec![RenderNode::Mesh(0), RenderNode::Mesh(1)];
+
+    let model = Arc::into_raw(read_model(|| Ok(r)).unwrap());
+    unsafe {
+        let a = p2l_rig_create(model, ptr::null_mut(), 0);
+        let b = p2l_rig_create(model, ptr::null_mut(), 0);
+        assert!(!a.is_null() && !b.is_null());
+        p2l_model_free(model);
+
+        // Idle frame: no changes reported on either mesh.
+        p2l_evaluate(a);
+        assert_eq!(p2l_mesh_changes(a, 0), MESH_VISIBLE);
+        assert_eq!(p2l_mesh_changes(a, 1), MESH_VISIBLE);
+
+        // Moving Bone 0 marks only Mesh 0's vertices changed; Mesh 1 stays clean.
+        p2l_set_parameter(a, 0, 1.0);
+        p2l_evaluate(a);
+        assert_eq!(p2l_mesh_changes(a, 0), MESH_VISIBLE | MESH_VERTICES_CHANGED);
+        assert_eq!(p2l_mesh_changes(a, 1), MESH_VISIBLE);
+
+        // Second evaluation at the exact same parameter must report zero changes (no drift).
+        p2l_evaluate(a);
+        assert_eq!(p2l_mesh_changes(a, 0), MESH_VISIBLE);
+        assert_eq!(p2l_mesh_changes(a, 1), MESH_VISIBLE);
+
+        // External part opacity & mesh color overrides must apply cleanly on zero-param-change frames and revert cleanly when cleared.
+        assert!(p2l_set_part_opacity(a, 0, 0.5));
+        let red = [1.0f32, 0.0, 0.0];
+        assert!(p2l_set_mesh_colors(a, 1, red.as_ptr(), ptr::null()));
+        p2l_evaluate(a);
+        assert_eq!(p2l_mesh_opacity(a, 1), 0.5);
+        assert_eq!(p2l_mesh_changes(a, 1), MESH_VISIBLE | MESH_OPACITY_CHANGED | MESH_COLORS_CHANGED);
+        // Repeating evaluation must NOT compound opacity (0.5 -> 0.25).
+        p2l_evaluate(a);
+        assert_eq!(p2l_mesh_opacity(a, 1), 0.5);
+        assert_eq!(p2l_mesh_changes(a, 1), MESH_VISIBLE);
+        // Clearing overrides restores exact base opacity & colors.
+        assert!(p2l_set_part_opacity(a, 0, 1.0));
+        assert!(p2l_set_mesh_colors(a, 1, ptr::null(), ptr::null()));
+        p2l_evaluate(a);
+        assert_eq!(p2l_mesh_opacity(a, 1), 1.0);
+        assert_eq!(p2l_mesh_changes(a, 1), MESH_VISIBLE | MESH_OPACITY_CHANGED | MESH_COLORS_CHANGED);
+
+        // Handle `b` stayed at default pose completely independent of `a`.
+        p2l_evaluate(b);
+        assert_eq!(p2l_mesh_changes(b, 0), MESH_VISIBLE);
+        assert!((&*a).model.eval_plan.get().is_some());
+        assert_ne!((&(*a).evaluator.pose.vertices)[0], (&(*b).evaluator.pose.vertices)[0]);
+
+        p2l_rig_free(a);
+        p2l_rig_free(b);
+    }
+}
+
+#[test]
+fn surface_slice_reports_vertex_changes_bounds_and_hit_test_via_ffi() {
+    let mut host = mesh("Host", None, vec![0.0, 0.0, 40.0, 0.0, 40.0, 40.0, 0.0, 40.0]);
+    host.geometry = Some(Geometry {
+        positions: vec![0.0, 0.0, 40.0, 0.0, 40.0, 40.0, 0.0, 40.0],
+        uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
+        indices: vec![0, 1, 2, 0, 2, 3],
+    });
+    host.offsets = Some(
+        Grid::new(
+            vec![Axis { parameter: 0, keys: vec![0.0, 1.0] }],
+            vec![
+                (vec![0], vec![0.0; 8]),
+                (vec![1], vec![20.0, 10.0, 20.0, 10.0, 20.0, 10.0, 20.0, 10.0]),
+            ],
+        )
+        .unwrap(),
+    );
+    let slice = Mesh {
+        id: "Slice".into(),
+        name: "Slice".into(),
+        parent: None,
+        blend: 0,
+        alpha_blend: 0,
+        masked_by: vec![],
+        invert_mask: false,
+        culling: false,
+        visible: true,
+        page: -1,
+        geometry: Some(Geometry {
+            positions: vec![],
+            uvs: vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0],
+            indices: vec![0, 1, 2, 0, 2, 3],
+        }),
+        offsets: None,
+        channels: vec![],
+        draw_order: 600.0,
+        opacity: 1.0,
+        multiply: WHITE,
+        screen: BLACK,
+        shapes: vec![],
+        influences: vec![],
+        slice_of: Some(0),
+        slice_shapes: vec![],
+    };
+    let mut r = rig(vec![parameter("Shift", 0.0, 1.0, 0.0)], vec![], vec![host, slice]);
+    r.render.children = vec![RenderNode::Mesh(0), RenderNode::Mesh(1)];
+    r.hit_areas = vec![("HitSlice".into(), "Slice".into(), vec![1])];
+
+    let model = Arc::into_raw(read_model(|| Ok(r)).unwrap());
+    unsafe {
+        let h = p2l_rig_create(model, ptr::null_mut(), 0);
+        assert!(!h.is_null());
+        p2l_model_free(model);
+
+        // Idle frame after load: no changes yet.
+        p2l_evaluate(h);
+        assert_eq!(p2l_mesh_changes(h, 1), MESH_VISIBLE);
+
+        // Bounds and hit test at rest [0..40, 0..40].
+        let (mut x0, mut y0, mut x1, mut y1) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        assert!(p2l_mesh_bounds(h, 1, &mut x0, &mut y0, &mut x1, &mut y1));
+        assert_eq!([x0, y0, x1, y1], [0.0, 0.0, 40.0, 40.0]);
+        let (mut area, mut mesh_idx, mut u, mut v, mut occ) = (-1i32, -1i32, 0.0f32, 0.0f32, false);
+        assert!(p2l_hit_test_ex(h, 20.0, 20.0, 0, &mut area, &mut mesh_idx, &mut u, &mut v, &mut occ));
+        assert_eq!((area, mesh_idx, occ), (0, 1, false));
+
+        // Deforming the host mesh MUST flag MESH_VERTICES_CHANGED on the SurfaceSlice too!
+        p2l_set_parameter(h, 0, 1.0);
+        p2l_evaluate(h);
+        assert_eq!(p2l_mesh_changes(h, 0), MESH_VISIBLE | MESH_VERTICES_CHANGED);
+        assert_eq!(p2l_mesh_changes(h, 1), MESH_VISIBLE | MESH_VERTICES_CHANGED);
+        assert!(p2l_mesh_bounds(h, 1, &mut x0, &mut y0, &mut x1, &mut y1));
+        assert_eq!([x0, y0, x1, y1], [20.0, 10.0, 60.0, 50.0]);
+
+        // Second evaluation at same parameter clears MESH_VERTICES_CHANGED on the slice.
+        p2l_evaluate(h);
+        assert_eq!(p2l_mesh_changes(h, 1), MESH_VISIBLE);
+
+        p2l_rig_free(h);
+    }
+}
